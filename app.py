@@ -1,6 +1,7 @@
 # ============================================================
-# EML CHAT — E Magna Limo members chat (v1)
+# EML CHAT — E Magna Limo members chat (v2 — rooms + DMs)
 # Your own platform. No Meta rules. Member-code gated.
+# v2 adds private 1-on-1 DMs between members.
 #
 # Run:  uvicorn app:app --host 0.0.0.0 --port $PORT
 # Env:  SENTINEL_INVITE_CODE  (required — sign-ups closed without it)
@@ -36,6 +37,11 @@ ROOMS = ["slime-pit", "x7-sentinel"]
 ROOM_LABELS = {"slime-pit": "THE SLIME PIT", "x7-sentinel": "X7 SENTINEL"}
 
 app = FastAPI(title="EML CHAT")
+
+
+def _dm_key(a, b):
+    lo, hi = sorted([a, b])
+    return f"dm:{lo}|{hi}"
 
 
 # ==========================
@@ -95,6 +101,13 @@ def _get_user(username):
     return row
 
 
+def _auth_user(req):
+    username = _token_user(req.cookies.get("emlchat"))
+    if not username or _get_user(username) is None:
+        return None
+    return username
+
+
 # ==========================
 # API
 # ==========================
@@ -151,25 +164,41 @@ async def logout():
 
 @app.get("/api/me")
 async def me(req: Request):
-    username = _token_user(req.cookies.get("emlchat"))
+    username = _auth_user(req)
     if not username:
         return JSONResponse({"error": "not logged in"}, status_code=401)
     row = _get_user(username)
-    if row is None:
-        return JSONResponse({"error": "not logged in"}, status_code=401)
     return {"username": username, "callsign": row["callsign"], "rooms": ROOMS, "labels": ROOM_LABELS}
 
 
-@app.get("/api/history")
-async def history(req: Request, room: str = "slime-pit"):
-    username = _token_user(req.cookies.get("emlchat"))
+@app.get("/api/members")
+async def members(req: Request):
+    username = _auth_user(req)
     if not username:
         return JSONResponse({"error": "not logged in"}, status_code=401)
-    if room not in ROOMS:
-        room = ROOMS[0]
     conn = _db()
     rows = conn.execute(
-        "SELECT callsign, username, body, ts FROM messages WHERE room = ? ORDER BY id DESC LIMIT 100", (room,)
+        "SELECT username, callsign FROM users WHERE username != ? ORDER BY created_at", (username,)
+    ).fetchall()
+    conn.close()
+    return {"members": [dict(r) for r in rows]}
+
+
+@app.get("/api/history")
+async def history(req: Request, room: str = "slime-pit", dm: str = ""):
+    username = _auth_user(req)
+    if not username:
+        return JSONResponse({"error": "not logged in"}, status_code=401)
+    if dm:
+        other = dm.strip().lower()
+        if other == username or _get_user(other) is None:
+            return JSONResponse({"error": "no such member"}, status_code=404)
+        key = _dm_key(username, other)
+    else:
+        key = room if room in ROOMS else ROOMS[0]
+    conn = _db()
+    rows = conn.execute(
+        "SELECT callsign, username, body, ts FROM messages WHERE room = ? ORDER BY id DESC LIMIT 100", (key,)
     ).fetchall()
     conn.close()
     return {"messages": [dict(r) for r in reversed(rows)]}
@@ -181,17 +210,17 @@ async def history(req: Request, room: str = "slime-pit"):
 
 class Hub:
     def __init__(self):
-        self.rooms = {r: {} for r in ROOMS}  # room -> {username: ws}
+        self.rooms = {}  # room key -> {username: ws}
 
-    async def broadcast(self, room, payload):
+    async def broadcast(self, key, payload):
         dead = []
-        for user, ws in list(self.rooms[room].items()):
+        for user, ws in list(self.rooms.get(key, {}).items()):
             try:
                 await ws.send_json(payload)
             except Exception:
                 dead.append(user)
         for user in dead:
-            self.rooms[room].pop(user, None)
+            self.rooms.get(key, {}).pop(user, None)
 
 
 hub = Hub()
@@ -211,19 +240,25 @@ async def ws_endpoint(ws: WebSocket):
     callsign = row["callsign"]
     await ws.accept()
     room = "slime-pit"
-    hub.rooms[room][username] = ws
-    await hub.broadcast(room, {"type": "system", "body": f"{callsign} slid into the Pit 🦎", "ts": _now()})
+    hub.rooms.setdefault(room, {})[username] = ws
+    await hub.broadcast(room, {"type": "system", "room": room, "body": f"{callsign} slid into the Pit 🦎", "ts": _now()})
     try:
         while True:
             data = await ws.receive_json()
             kind = data.get("type")
             if kind == "join":
-                new_room = data.get("room")
-                if new_room in ROOMS and new_room != room:
-                    hub.rooms[room].pop(username, None)
-                    room = new_room
-                    hub.rooms[room][username] = ws
-                    await hub.broadcast(room, {"type": "system", "body": f"{callsign} pulled up", "ts": _now()})
+                new_key = None
+                dm_with = (data.get("dm") or "").strip().lower()
+                if dm_with and dm_with != username and _get_user(dm_with) is not None:
+                    new_key = _dm_key(username, dm_with)
+                elif data.get("room") in ROOMS:
+                    new_key = data.get("room")
+                if new_key and new_key != room:
+                    hub.rooms.get(room, {}).pop(username, None)
+                    room = new_key
+                    hub.rooms.setdefault(room, {})[username] = ws
+                    if room in ROOMS:
+                        await hub.broadcast(room, {"type": "system", "room": room, "body": f"{callsign} pulled up", "ts": _now()})
             elif kind == "msg":
                 body = (data.get("body") or "").strip()[:500]
                 if body:
@@ -235,11 +270,11 @@ async def ws_endpoint(ws: WebSocket):
                     )
                     conn.commit()
                     conn.close()
-                    await hub.broadcast(room, {"type": "msg", "callsign": callsign, "username": username, "body": body, "ts": ts})
+                    await hub.broadcast(room, {"type": "msg", "room": room, "callsign": callsign, "username": username, "body": body, "ts": ts})
     except WebSocketDisconnect:
         pass
     finally:
-        hub.rooms[room].pop(username, None)
+        hub.rooms.get(room, {}).pop(username, None)
 
 
 def _now():
@@ -269,12 +304,17 @@ PAGE = """<!DOCTYPE html>
   .tabs button { background:#161616; color:#aaa; border:1px solid #333; }
   .tabs button.on { background:#d4af37; color:#191204; }
   #chat { display:none; }
-  #msgs { height: 52vh; overflow-y:auto; border:1px solid #262626; border-radius:12px; padding:12px; background:#101010; }
+  #msgs { height: 46vh; overflow-y:auto; border:1px solid #262626; border-radius:12px; padding:12px; background:#101010; }
   .m { margin: 8px 0; } .m b { color:#d4af37; } .m span { color:#777; font-size:12px; margin-left:6px; }
   .sys { color:#39ff14; font-style: italic; margin: 8px 0; font-size: 14px; }
   .err { color:#ff6b6b; min-height: 20px; font-size: 14px; }
   .row { display:flex; gap:8px; } .row input { flex:1; } .row button { width:110px; }
   .me { color:#aaa; font-size: 14px; margin: 6px 0 0; }
+  .view-label { color:#39ff14; font-size: 13px; letter-spacing: 1px; margin: 4px 0 0; min-height: 16px; }
+  #members { display:flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+  #members button { width:auto; padding: 8px 12px; font-size: 14px; background:#161616; color:#ddd; border:1px solid #333; font-weight: 600; }
+  #members button.on { background:#39ff14; color:#04150a; }
+  .members-title { color:#888; font-size: 12px; letter-spacing: 1px; margin-top: 10px; }
 </style></head><body><div class="wrap">
   <h1>🦎 EML CHAT</h1><div class="sub">E MAGNA LIMO — THE GREAT SLIME — MEMBERS ONLY</div>
 
@@ -304,6 +344,9 @@ PAGE = """<!DOCTYPE html>
       <button id="room-slime-pit" class="on" onclick="joinRoom('slime-pit')">🦎 THE SLIME PIT</button>
       <button id="room-x7-sentinel" onclick="joinRoom('x7-sentinel')">🤖 X7 SENTINEL</button>
     </div>
+    <div class="members-title">🔒 PRIVATE DM — TAP A MEMBER</div>
+    <div id="members"></div>
+    <div class="view-label" id="view-label"></div>
     <div id="msgs"></div>
     <div class="row">
       <input id="msg-in" placeholder="Talk your talk…" maxlength="500" onkeydown="if(event.key==='Enter')sendMsg()">
@@ -313,7 +356,7 @@ PAGE = """<!DOCTYPE html>
   </div>
 
 <script>
-let ws = null, room = 'slime-pit', me = null;
+let ws = null, view = {kind:'room', id:'slime-pit'}, me = null, memberList = [];
 function showTab(t){
   document.getElementById('form-login').style.display = t==='login' ? 'block':'none';
   document.getElementById('form-signup').style.display = t==='signup' ? 'block':'none';
@@ -337,6 +380,11 @@ async function doSignup(){
 }
 function v(id){ return document.getElementById(id).value.trim(); }
 function err(m){ document.getElementById('auth-err').textContent = m; }
+function viewKey(){
+  if(view.kind === 'room') return view.id;
+  const pair = [me.username, view.with].sort();
+  return 'dm:' + pair[0] + '|' + pair[1];
+}
 async function enter(){
   const r = await fetch('/api/me');
   if(!r.ok) return;
@@ -344,15 +392,46 @@ async function enter(){
   document.getElementById('auth').style.display = 'none';
   document.getElementById('chat').style.display = 'block';
   document.getElementById('me-line').textContent = '🧠 ' + me.callsign + ' (@' + me.username + ')';
-  await loadHistory(room);
+  await loadMembers();
+  await loadHistory();
   connect();
+  setInterval(loadMembers, 30000);
 }
-async function loadHistory(rm){
-  const r = await fetch('/api/history?room=' + rm);
+async function loadMembers(){
+  const r = await fetch('/api/members');
+  if(!r.ok) return;
+  const d = await r.json();
+  memberList = d.members;
+  const box = document.getElementById('members'); box.innerHTML = '';
+  if(!memberList.length){ box.innerHTML = '<span style="color:#666;font-size:13px">No other members yet</span>'; return; }
+  memberList.forEach(m => {
+    const b = document.createElement('button');
+    b.textContent = m.callsign + ' (@' + m.username + ')';
+    b.id = 'dm-' + m.username;
+    if(view.kind === 'dm' && view.with === m.username) b.className = 'on';
+    b.onclick = () => openDM(m.username);
+    box.appendChild(b);
+  });
+}
+async function loadHistory(){
+  const q = view.kind === 'dm' ? ('dm=' + encodeURIComponent(view.with)) : ('room=' + view.id);
+  const r = await fetch('/api/history?' + q);
   const box = document.getElementById('msgs'); box.innerHTML = '';
   if(r.ok){ const d = await r.json(); d.messages.forEach(m => addMsg(m)); }
+  updateChrome();
+}
+function updateChrome(){
+  document.getElementById('room-slime-pit').className = (view.kind==='room' && view.id==='slime-pit') ? 'on':'';
+  document.getElementById('room-x7-sentinel').className = (view.kind==='room' && view.id==='x7-sentinel') ? 'on':'';
+  memberList.forEach(m => { const b = document.getElementById('dm-' + m.username); if(b) b.className = (view.kind==='dm' && view.with===m.username) ? 'on':''; });
+  const lbl = document.getElementById('view-label');
+  if(view.kind === 'dm'){
+    const m = memberList.find(x => x.username === view.with);
+    lbl.textContent = '🔒 PRIVATE DM — ' + (m ? m.callsign : view.with) + ' — only you two see this';
+  } else lbl.textContent = '';
 }
 function addMsg(m){
+  if(m.room && m.room !== viewKey()) return;
   const box = document.getElementById('msgs');
   const div = document.createElement('div');
   if(m.type === 'system' || !m.callsign){ div.className='sys'; div.textContent = m.body; }
@@ -365,15 +444,22 @@ function addMsg(m){
 function connect(){
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(proto + '//' + location.host + '/ws');
+  ws.onopen = () => {
+    if(view.kind === 'dm') ws.send(JSON.stringify({type:'join', dm: view.with}));
+    else if(view.id !== 'slime-pit') ws.send(JSON.stringify({type:'join', room: view.id}));
+  };
   ws.onmessage = e => addMsg(JSON.parse(e.data));
   ws.onclose = () => setTimeout(() => { if(me) connect(); }, 3000);
 }
 async function joinRoom(rm){
-  room = rm;
-  document.getElementById('room-slime-pit').className = rm==='slime-pit' ? 'on':'';
-  document.getElementById('room-x7-sentinel').className = rm==='x7-sentinel' ? 'on':'';
-  await loadHistory(rm);
+  view = {kind:'room', id: rm};
+  await loadHistory();
   if(ws && ws.readyState === 1) ws.send(JSON.stringify({type:'join', room: rm}));
+}
+async function openDM(username){
+  view = {kind:'dm', with: username};
+  await loadHistory();
+  if(ws && ws.readyState === 1) ws.send(JSON.stringify({type:'join', dm: username}));
 }
 function sendMsg(){
   const inp = document.getElementById('msg-in');
